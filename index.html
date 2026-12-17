@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EMA 20 Pullback Scanner</title>
+<style>
+:root{
+  --bg:#14171c; --panel:#1b2027; --line:#2a313b; --text:#e6e9ee; --mute:#8a94a3;
+  --long:#35c47a; --short:#ef5b5b; --warn:#e0b341;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 "Segoe UI",system-ui,sans-serif;padding:16px;max-width:1000px;margin-inline:auto}
+h1{font-size:20px;margin:0 0 4px}
+p.sub{color:var(--mute);margin:0 0 16px}
+.controls{display:flex;flex-wrap:wrap;gap:12px;align-items:end;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px;margin-bottom:12px}
+label{display:flex;flex-direction:column;font-size:12px;color:var(--mute);gap:4px}
+select,input{background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:6px;padding:7px 8px;font-size:14px;width:110px}
+button{background:var(--long);color:#0b1410;border:0;border-radius:6px;padding:9px 16px;font-weight:600;font-size:14px;cursor:pointer}
+button:disabled{opacity:.5;cursor:default}
+button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid var(--warn);outline-offset:2px}
+#status{color:var(--mute);margin:8px 0 14px;min-height:20px}
+h2{font-size:16px;margin:18px 0 8px;display:flex;gap:8px;align-items:center}
+h2 .dot{width:10px;height:10px;border-radius:50%}
+.tablewrap{overflow-x:auto;border:1px solid var(--line);border-radius:8px}
+table{border-collapse:collapse;width:100%;min-width:560px}
+th,td{padding:8px 12px;text-align:right;border-bottom:1px solid var(--line);white-space:nowrap}
+th:first-child,td:first-child{text-align:left}
+th{color:var(--mute);font-weight:500;font-size:13px;background:var(--panel)}
+tr:last-child td{border-bottom:0}
+td a{color:var(--text);text-decoration:none;font-weight:600}
+td a:hover{text-decoration:underline}
+.tag{padding:2px 8px;border-radius:10px;font-size:12px}
+.tag.sig{background:rgba(53,196,122,.18);color:var(--long)}
+.tag.sigS{background:rgba(239,91,91,.18);color:var(--short)}
+.tag.ext{background:rgba(138,148,163,.15);color:var(--mute)}
+.empty{padding:16px;color:var(--mute)}
+</style>
+</head>
+<body>
+<h1>EMA 20 pullback scanner</h1>
+<p class="sub">Long: EMA 20 above 50 and 100, price at the 20. Short: EMA 20 below 50 and 100, price at the 20.</p>
+
+<div class="controls">
+  <label>Timeframe
+    <select id="tf"><option value="15" selected>15m</option><option value="60">1h</option><option value="240">4h</option></select>
+  </label>
+  <label>Market
+    <select id="cat"><option value="linear" selected>USDT perps</option><option value="spot">Spot</option></select>
+  </label>
+  <label>Max distance to EMA 20 (%)
+    <input id="thr" type="number" step="0.1" min="0.1" value="0.5">
+  </label>
+  <label>Top pairs by volume
+    <input id="top" type="number" step="5" min="5" max="200" value="10">
+  </label>
+  <label>Min signals to show
+    <input id="minsig" type="number" step="1" min="1" value="2">
+  </label>
+  <label>Alignment
+    <select id="al"><option value="1" selected>Strict (20 &gt; 50 &gt; 100)</option><option value="0">Loose (20 above both)</option></select>
+  </label>
+  <label>Pullback filter
+    <select id="pb"><option value="0" selected>Off</option><option value="1">On</option></select>
+  </label>
+  <label>Ran away by (%)
+    <input id="pbpct" type="number" step="0.1" min="0.1" value="1.5">
+  </label>
+  <label>Within last (candles)
+    <input id="pbn" type="number" step="5" min="5" value="30">
+  </label>
+  <label>Candle
+    <select id="closed"><option value="0" selected>Live</option><option value="1">Last closed</option></select>
+  </label>
+  <button id="go">Scan</button>
+</div>
+<div id="status"></div>
+<div id="out"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+const API = "https://api.bybit.com/v5/market";
+
+function ema(values, period){
+  const k = 2/(period+1);
+  let e = values[0];
+  for (let i=1;i<values.length;i++) e = values[i]*k + e*(1-k);
+  return e;
+}
+
+function emaSeries(values, period){
+  const k = 2/(period+1); const out = [values[0]];
+  for (let i=1;i<values.length;i++) out.push(values[i]*k + out[i-1]*(1-k));
+  return out;
+}
+
+async function getJSON(url){
+  const r = await fetch(url);
+  if(!r.ok) throw new Error("HTTP "+r.status);
+  const j = await r.json();
+  if(j.retCode !== 0) throw new Error(j.retMsg);
+  return j.result;
+}
+
+async function analyse(symbol, cat, tf, useClosed, pbPct, pbN){
+  const res = await getJSON(`${API}/kline?category=${cat}&symbol=${symbol}&interval=${tf}&limit=250`);
+  // Bybit returns newest first: [start, open, high, low, close, volume, turnover]
+  let k = res.list.slice().reverse();
+  if (useClosed) k = k.slice(0, -1);
+  if (k.length < 120) return null;
+  const closes = k.map(c => +c[4]);
+  const last = k[k.length-1];
+  const high = +last[2], low = +last[3], close = +last[4];
+  const s20 = emaSeries(closes,20);
+  const e20 = s20[s20.length-1], e50 = ema(closes,50), e100 = ema(closes,100);
+  // Largest move away from the 20 in the last N candles (before the current one)
+  let awayUp = 0, awayDown = 0;
+  for (let i = Math.max(0, closes.length-1-pbN); i < closes.length-1; i++){
+    const d = (closes[i]-s20[i])/s20[i]*100;
+    if (d > awayUp) awayUp = d;
+    if (-d > awayDown) awayDown = -d;
+  }
+  const longAligned  = e20 > e50 && e20 > e100;
+  const shortAligned = e20 < e50 && e20 < e100;
+  const longStrict = e20 > e50 && e50 > e100, shortStrict = e20 < e50 && e50 < e100;
+  // Long: how far the candle low sits from the 20. Short: how far the candle high sits from the 20.
+  const distLong  = (low  - e20) / e20 * 100;
+  const distShort = (high - e20) / e20 * 100;
+  return { symbol, close, e20, e50, e100, awayUp, awayDown, pbPct, longStrict, shortStrict, longAligned, shortAligned, distLong, distShort };
+}
+
+async function runPool(items, size, fn){
+  const out = []; let i = 0;
+  await Promise.all(Array.from({length:size}, async () => {
+    while(i < items.length){
+      const my = items[i++];
+      try { const r = await fn(my); if(r) out.push(r); } catch(e){}
+    }
+  }));
+  return out;
+}
+
+function fmt(n){ return n >= 100 ? n.toFixed(2) : n >= 1 ? n.toFixed(4) : n.toPrecision(4); }
+
+function table(rows, side, thr, cat){
+  if(!rows.length) return `<div class="empty">No signals.</div>`;
+  const body = rows.map(r => {
+    const d = side === "long" ? r.distLong : r.distShort;
+    const hit = Math.abs(d) <= thr;
+    const tag = hit ? `<span class="tag ${side==="long"?"sig":"sigS"}">Signal</span>` : `<span class="tag ext">Extended, wait</span>`;
+    const link = `https://www.bybit.com/trade/${cat==="spot"?"spot":"usdt"}/${r.symbol.replace("USDT","")}${cat==="spot"?"/USDT":"USDT"}`;
+    return `<tr><td><a href="${link}" target="_blank" rel="noopener">${r.symbol}</a></td><td>${fmt(r.close)}</td><td>${fmt(r.e20)}</td><td>${fmt(r.e50)}</td><td>${fmt(r.e100)}</td><td>${d>=0?"+":""}${d.toFixed(2)}%</td><td>${tag}</td></tr>`;
+  }).join("");
+  return `<div class="tablewrap"><table><thead><tr><th>Pair</th><th>Price</th><th>EMA 20</th><th>EMA 50</th><th>EMA 100</th><th>${side==="long"?"Low":"High"} vs EMA 20</th><th>Status</th></tr></thead><tbody>${body}</tbody></table></div>`;
+}
+
+async function scan(){
+  const tf = $("tf").value, tfName = $("tf").selectedOptions[0].text, cat = $("cat").value, thr = +$("thr").value, top = +$("top").value, useClosed = $("closed").value === "1";
+  const minSig = +$("minsig").value, pbOn = $("pb").value === "1", pbPct = +$("pbpct").value, pbN = +$("pbn").value;
+  $("go").disabled = true; $("out").innerHTML = "";
+  try{
+    $("status").textContent = "Loading pairs...";
+    const t = await getJSON(`${API}/tickers?category=${cat}`);
+    const pairs = t.list.filter(x => x.symbol.endsWith("USDT"))
+      .sort((a,b) => +b.turnover24h - +a.turnover24h).slice(0, top).map(x => x.symbol);
+    let done = 0;
+    const results = await runPool(pairs, 8, async s => {
+      const r = await analyse(s, cat, tf, useClosed, pbPct, pbN);
+      $("status").textContent = `Scanning ${++done} of ${pairs.length}...`;
+      return r;
+    });
+    const isSig = (r, side) => {
+      const strict = $("al").value === "1";
+      const aligned = side === "long" ? (strict ? r.longStrict : r.longAligned) : (strict ? r.shortStrict : r.shortAligned);
+      const d = side === "long" ? r.distLong : r.distShort;
+      const away = side === "long" ? r.awayUp : r.awayDown;
+      return aligned && Math.abs(d) <= thr && (!pbOn || away >= pbPct);
+    };
+    const block = (side, color, label) => {
+      const sigs = results.filter(r => isSig(r, side))
+        .sort((a,b) => Math.abs(side==="long"?a.distLong:a.distShort) - Math.abs(side==="long"?b.distLong:b.distShort));
+      const n = sigs.length;
+      const head = `<h2><span class="dot" style="background:var(--${color})"></span>${label}: ${n} of top ${pairs.length} at the setup (${tfName})</h2>`;
+      if (n < minSig) return head + `<div class="empty">Fewer than ${minSig} of the top ${pairs.length} pairs are at the setup, so nothing is shown.</div>`;
+      return head + table(sigs, side, thr, cat);
+    };
+    $("out").innerHTML = block("long","long","Longs") + block("short","short","Shorts");
+    $("status").textContent = `Scanned ${results.length} pairs at ${new Date().toLocaleTimeString()}.`;
+  }catch(e){
+    $("status").textContent = "Scan failed: " + e.message + ". Open this page from your own hosting, not from a preview.";
+  }
+  $("go").disabled = false;
+}
+$("go").addEventListener("click", scan);
+scan();
+</script>
+</body>
+</html>
